@@ -10,6 +10,15 @@ This project demonstrates how production backend systems decouple client request
 
 ![Architecture Diagram](./docs/architecture.png)
 
+```mermaid
+flowchart LR
+    Client["Client / Web Console (:8080)"] -->|REST HTTP| API["API Service (:8080)"]
+    API -->|Save Task + Outbox| DB[("MySQL 8 (:3307)")]
+    API -->|Outbox Poller (5s) -> task_queue| MQ["RabbitMQ (:5672 / :15672)"]
+    MQ -->|Consume task_queue & task_dlq| Worker["Worker Service (:8081)"]
+    Worker -->|Update Status & Logs| DB
+```
+
 ### Components
 
 | Component | Port | Responsibility |
@@ -33,22 +42,73 @@ This project demonstrates how production backend systems decouple client request
 5. `OutboxPublisherImpl` (`@Scheduled(fixedDelay = 5000)`) polls `task_outbox` for `PENDING` events, publishes `taskId` to `task_queue` via `TaskProducer`, and marks the outbox row as `SENT`. If RabbitMQ is temporarily down, the outbox row remains `PENDING` and is retried on the next poll.
 
 ### 2. Asynchronous Processing, Retries & DLQ (`worker-service`)
-```text
-Client → POST /tasks → API Service → MySQL (tasks + task_outbox)
-                                           │
-                                    Outbox Poller (5s)
-                                           │
-                                           ▼
-                                    [ task_queue ]
-                                           │
-                                           ▼
-                                    Worker Service
-                              ┌────────────┴────────────┐
-                              │ Success                 │ Exception
-                              ▼                         ▼
-                      status = COMPLETED       retryCount < 3 ?
-                                                ├── YES → status = PENDING → [ task_retry_queue (5s TTL) ] ──(expires)──► back to [ task_queue ]
-                                                └── NO  → status = FAILED  → AmqpRejectAndDontRequeueException → [ task_dlx ] → [ task_dlq ]
+
+```mermaid
+flowchart TD
+    A["Client: POST /tasks"] --> B["API Service (@Transactional)"]
+    B --> C["MySQL: Save tasks (PENDING) + task_outbox (PENDING)"]
+    C --> D["OutboxPublisherImpl (@Scheduled 5s)"]
+    D -->|"Publish taskId & mark SENT"| Q["RabbitMQ: task_queue"]
+    Q --> W["Worker: TaskConsumer"]
+    W --> IDEM{"Atomic DB Update: PENDING -> PROCESSING"}
+    IDEM -->|"0 rows updated"| SKIP["Skip Duplicate Message"]
+    IDEM -->|"1 row updated"| EXEC["TaskProcessorFactory -> EmailTaskProcessor"]
+    EXEC -->|Success| DONE["MySQL: status = COMPLETED + Log COMPLETED"]
+    EXEC -->|Exception| FAIL["Log FAILED & Increment retryCount"]
+    FAIL --> RETRY{"retryCount < 3?"}
+    RETRY -->|Yes| RQ["Reset PENDING -> task_retry_queue (5s TTL)"]
+    RQ -->|"TTL Expires (Dead-Letter)"| Q
+    RETRY -->|No| DLX["MySQL: status = FAILED -> Throw AmqpRejectAndDontRequeueException"]
+    DLX --> DLQ["task_dlx -> task_dlq -> DeadLetterConsumer"]
+```
+
+### 3. Request-to-Execution Sequence
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant A as API Service
+    participant DB as MySQL
+    participant O as Outbox Poller (5s)
+    participant R as RabbitMQ
+    participant W as Worker Service
+
+    C->>A: POST /tasks (EMAIL, payload)
+    A->>DB: Save Task (PENDING) + TaskOutbox (PENDING)
+    A-->>C: 201 Created (returns task id)
+    loop Every 5 seconds
+        O->>DB: Fetch PENDING outbox events
+        O->>R: Publish taskId to task_queue
+        O->>DB: Mark outbox event SENT
+    end
+    R->>W: Deliver taskId from task_queue
+    W->>DB: Atomic UPDATE status = PROCESSING
+    W->>DB: Insert STARTED row in task_execution_logs
+    alt Processing Succeeds
+        W->>DB: Update Task = COMPLETED & Log = COMPLETED
+    else Processing Fails (retryCount < 3)
+        W->>DB: Log = FAILED, retryCount++, Task = PENDING
+        W->>R: Send taskId to task_retry_queue (5s TTL)
+        Note over R: After 5s TTL, RabbitMQ routes back to task_queue
+    else Retries Exhausted (retryCount >= 3)
+        W->>DB: Update Task = FAILED
+        W--xR: Reject message -> task_dlx -> task_dlq
+        R->>W: DeadLetterConsumer logs DLQ event
+    end
+```
+
+### 4. Task Lifecycle State Machine
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING: POST /tasks
+    PENDING --> PROCESSING: Worker atomic claim
+    PROCESSING --> COMPLETED: Execution succeeds
+    PROCESSING --> PENDING: Failure with retryCount < 3 (5s TTL retry)
+    PROCESSING --> FAILED: Failure with retryCount >= 3 (Routed to DLQ)
+    COMPLETED --> [*]
+    FAILED --> [*]
 ```
 
 1. **Idempotency Check:** `TaskConsumer` consumes `taskId` from `task_queue` and runs an atomic conditional SQL update (`markAsProcessingIfPending`):
@@ -133,6 +193,40 @@ curl -X POST http://localhost:8080/tasks \
 ---
 
 ## Database Tables (`task_platform`)
+
+```mermaid
+erDiagram
+    TASKS ||--o{ TASK_OUTBOX : "tracked_by"
+    TASKS ||--o{ TASK_EXECUTION_LOGS : "logs_attempts"
+
+    TASKS {
+        bigint id PK
+        varchar task_type
+        text payload
+        varchar status
+        int retry_count
+        datetime create_at
+        datetime processed_at
+    }
+
+    TASK_OUTBOX {
+        bigint id PK
+        bigint task_id
+        varchar status
+        datetime created_at
+        datetime processed_at
+    }
+
+    TASK_EXECUTION_LOGS {
+        bigint id PK
+        bigint task_id
+        int attempt
+        varchar status
+        datetime started_at
+        datetime finished_at
+        text error_message
+    }
+```
 
 | Table | Written By | Purpose |
 |---|---|---|
