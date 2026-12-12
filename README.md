@@ -12,11 +12,11 @@ This project demonstrates how production backend systems decouple client request
 
 ```mermaid
 flowchart LR
-    Client["Client / Web Console (:8080)"] -->|REST HTTP| API["API Service (:8080)"]
-    API -->|Save Task + Outbox| DB[("MySQL 8 (:3307)")]
-    API -->|Outbox Poller (5s) -> task_queue| MQ["RabbitMQ (:5672 / :15672)"]
-    MQ -->|Consume task_queue & task_dlq| Worker["Worker Service (:8081)"]
-    Worker -->|Update Status & Logs| DB
+    Client["Client / Web Console :8080"] -->|"REST HTTP"| API["API Service :8080"]
+    API -->|"Save Task and Outbox"| DB[("MySQL 8 :3307")]
+    API -->|"Outbox Poller 5s to task_queue"| MQ["RabbitMQ :5672 / :15672"]
+    MQ -->|"Consume task_queue and task_dlq"| Worker["Worker Service :8081"]
+    Worker -->|"Update Status and Logs"| DB
 ```
 
 ### Components
@@ -45,21 +45,21 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-    A["Client: POST /tasks"] --> B["API Service (@Transactional)"]
-    B --> C["MySQL: Save tasks (PENDING) + task_outbox (PENDING)"]
-    C --> D["OutboxPublisherImpl (@Scheduled 5s)"]
-    D -->|"Publish taskId & mark SENT"| Q["RabbitMQ: task_queue"]
+    A["Client: POST /tasks"] --> B["API Service - Transactional"]
+    B --> C["MySQL: Save tasks PENDING and task_outbox PENDING"]
+    C --> D["OutboxPublisherImpl - Scheduled 5s"]
+    D -->|"Publish taskId and mark SENT"| Q["RabbitMQ: task_queue"]
     Q --> W["Worker: TaskConsumer"]
-    W --> IDEM{"Atomic DB Update: PENDING -> PROCESSING"}
+    W --> IDEM{"Atomic DB Update: PENDING to PROCESSING"}
     IDEM -->|"0 rows updated"| SKIP["Skip Duplicate Message"]
-    IDEM -->|"1 row updated"| EXEC["TaskProcessorFactory -> EmailTaskProcessor"]
-    EXEC -->|Success| DONE["MySQL: status = COMPLETED + Log COMPLETED"]
-    EXEC -->|Exception| FAIL["Log FAILED & Increment retryCount"]
-    FAIL --> RETRY{"retryCount < 3?"}
-    RETRY -->|Yes| RQ["Reset PENDING -> task_retry_queue (5s TTL)"]
-    RQ -->|"TTL Expires (Dead-Letter)"| Q
-    RETRY -->|No| DLX["MySQL: status = FAILED -> Throw AmqpRejectAndDontRequeueException"]
-    DLX --> DLQ["task_dlx -> task_dlq -> DeadLetterConsumer"]
+    IDEM -->|"1 row updated"| EXEC["TaskProcessorFactory to EmailTaskProcessor"]
+    EXEC -->|"Success"| DONE["MySQL: status COMPLETED and Log COMPLETED"]
+    EXEC -->|"Exception"| FAIL["Log FAILED and Increment retryCount"]
+    FAIL --> RETRY{"retryCount less than 3?"}
+    RETRY -->|"Yes"| RQ["Reset PENDING to task_retry_queue 5s TTL"]
+    RQ -->|"TTL Expires - Dead-Letter"| Q
+    RETRY -->|"No"| DLX["MySQL: status FAILED and AmqpRejectAndDontRequeueException"]
+    DLX --> DLQ["task_dlx to task_dlq to DeadLetterConsumer"]
 ```
 
 ### 3. Request-to-Execution Sequence
@@ -70,13 +70,13 @@ sequenceDiagram
     participant C as Client
     participant A as API Service
     participant DB as MySQL
-    participant O as Outbox Poller (5s)
+    participant O as Outbox Poller
     participant R as RabbitMQ
     participant W as Worker Service
 
-    C->>A: POST /tasks (EMAIL, payload)
-    A->>DB: Save Task (PENDING) + TaskOutbox (PENDING)
-    A-->>C: 201 Created (returns task id)
+    C->>A: POST /tasks - EMAIL and payload
+    A->>DB: Save Task PENDING and TaskOutbox PENDING
+    A-->>C: 201 Created - returns task id
     loop Every 5 seconds
         O->>DB: Fetch PENDING outbox events
         O->>R: Publish taskId to task_queue
@@ -86,14 +86,14 @@ sequenceDiagram
     W->>DB: Atomic UPDATE status = PROCESSING
     W->>DB: Insert STARTED row in task_execution_logs
     alt Processing Succeeds
-        W->>DB: Update Task = COMPLETED & Log = COMPLETED
-    else Processing Fails (retryCount < 3)
+        W->>DB: Update Task = COMPLETED and Log = COMPLETED
+    else Processing Fails and retryCount less than 3
         W->>DB: Log = FAILED, retryCount++, Task = PENDING
-        W->>R: Send taskId to task_retry_queue (5s TTL)
+        W->>R: Send taskId to task_retry_queue with 5s TTL
         Note over R: After 5s TTL, RabbitMQ routes back to task_queue
-    else Retries Exhausted (retryCount >= 3)
+    else Retries Exhausted - retryCount reached 3
         W->>DB: Update Task = FAILED
-        W--xR: Reject message -> task_dlx -> task_dlq
+        W--xR: Reject message to task_dlx and task_dlq
         R->>W: DeadLetterConsumer logs DLQ event
     end
 ```
@@ -105,8 +105,8 @@ stateDiagram-v2
     [*] --> PENDING: POST /tasks
     PENDING --> PROCESSING: Worker atomic claim
     PROCESSING --> COMPLETED: Execution succeeds
-    PROCESSING --> PENDING: Failure with retryCount < 3 (5s TTL retry)
-    PROCESSING --> FAILED: Failure with retryCount >= 3 (Routed to DLQ)
+    PROCESSING --> PENDING: Retryable failure with 5s TTL
+    PROCESSING --> FAILED: Retries exhausted - routed to DLQ
     COMPLETED --> [*]
     FAILED --> [*]
 ```
