@@ -400,3 +400,7 @@ distributed-task-processing-platform/
 - Database migrations with Flyway / Liquibase
 - JWT Authentication & API Gateway
 - Observability with Prometheus & Grafana
+
+---
+
+© 2026 Raghav Sharan Mishra. All rights reserved.
